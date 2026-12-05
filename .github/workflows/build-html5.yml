@@ -1,0 +1,72 @@
+name: Build HTML5 Game
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-html5:
+    name: Compile Standalone HTML5 File
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Type-check and run physics tests
+        run: |
+          npm run lint
+          npm test
+
+      - name: Build single-file HTML5 game
+        run: npm run build:html5
+
+      - name: Verify standalone HTML5 bundle
+        run: |
+          test -f dist/super-plumber-bros.html
+          test -f dist/index.html
+          if grep -qE 'src="/?assets/|href="/?assets/' dist/super-plumber-bros.html; then
+            echo "Error: found un-inlined local asset references in dist/super-plumber-bros.html"
+            exit 1
+          fi
+          ls -lh dist/super-plumber-bros.html
+
+      - name: Upload standalone HTML5 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: super-plumber-bros-html5
+          path: dist/super-plumber-bros.html
+          retention-days: 90
+
+      - name: Write download instructions to summary
+        run: |
+          SIZE=$(du -h dist/super-plumber-bros.html | cut -f1)
+          {
+            echo "## Super Plumber Bros — HTML5 Build Ready"
+            echo ""
+            echo "- **Output file:** \`super-plumber-bros.html\` (\`${SIZE}\`)"
+            echo "- **How to play:** Download the \`super-plumber-bros-html5\` artifact from this workflow run, unzip it, and open \`super-plumber-bros.html\` directly in Chrome, Edge, Firefox, or Safari."
+          } >> "$GITHUB_STEP_SUMMARY"
