@@ -1,5 +1,13 @@
 import { LEVEL_ROWS, TILE_SIZE, type TileKind, type WorldTheme } from './levels';
-import type { EnemyState, PlayerState, PowerupItem, WorldState } from './physics';
+import {
+  sampleGhostAtTime,
+  SMALL_HEIGHT,
+  SUPER_HEIGHT,
+  type EnemyState,
+  type PlayerState,
+  type PowerupItem,
+  type WorldState,
+} from './physics';
 
 interface ThemePalette {
   skyTop: string;
@@ -47,6 +55,28 @@ const PALETTES: Record<WorldTheme, ThemePalette> = {
     brick: '#D97706',
     brickMortar: '#78350F',
   },
+  sunset: {
+    skyTop: '#4C1D95',
+    skyBottom: '#FB923C',
+    hillFar: '#7C3AED',
+    hillNear: '#4338CA',
+    soil: '#7C2D12',
+    soilAccent: '#431407',
+    topCap: '#F59E0B',
+    brick: '#EA580C',
+    brickMortar: '#431407',
+  },
+  fortress: {
+    skyTop: '#18181B',
+    skyBottom: '#7F1D1D',
+    hillFar: '#3F3F46',
+    hillNear: '#27272A',
+    soil: '#27272A',
+    soilAccent: '#18181B',
+    topCap: '#EF4444',
+    brick: '#52525B',
+    brickMortar: '#18181B',
+  },
 };
 
 export function computeViewportScale(canvasWidth: number, canvasHeight: number): {
@@ -74,7 +104,9 @@ type StaticSpriteKey =
   | 'pipe_tl'
   | 'pipe_tr'
   | 'pipe_bl'
-  | 'pipe_br';
+  | 'pipe_br'
+  | 'boost'
+  | 'spring';
 
 const spriteCache = new Map<string, HTMLCanvasElement>();
 
@@ -209,6 +241,38 @@ function getTileSprite(theme: WorldTheme, key: StaticSpriteKey): HTMLCanvasEleme
       ctx.strokeRect(inset, 0, w, TILE_SIZE);
       break;
     }
+    case 'boost': {
+      ctx.fillStyle = '#0F172A';
+      ctx.fillRect(0, TILE_SIZE - 10, TILE_SIZE, 10);
+      ctx.fillStyle = '#06B6D4';
+      ctx.fillRect(1, TILE_SIZE - 9, TILE_SIZE - 2, 3);
+      ctx.fillStyle = '#FACC15';
+      // Dual speed chevrons
+      for (const ox of [5, 16]) {
+        ctx.beginPath();
+        ctx.moveTo(ox, TILE_SIZE - 16);
+        ctx.lineTo(ox + 6, TILE_SIZE - 11);
+        ctx.lineTo(ox, TILE_SIZE - 6);
+        ctx.lineTo(ox + 4, TILE_SIZE - 6);
+        ctx.lineTo(ox + 10, TILE_SIZE - 11);
+        ctx.lineTo(ox + 4, TILE_SIZE - 16);
+        ctx.closePath();
+        ctx.fill();
+      }
+      break;
+    }
+    case 'spring': {
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(4, TILE_SIZE - 5, TILE_SIZE - 8, 5);
+      ctx.fillStyle = '#CBD5E1';
+      ctx.fillRect(9, TILE_SIZE - 13, 4, 8);
+      ctx.fillRect(TILE_SIZE - 13, TILE_SIZE - 13, 4, 8);
+      ctx.fillStyle = '#EF4444';
+      ctx.fillRect(2, TILE_SIZE - 19, TILE_SIZE - 4, 7);
+      ctx.fillStyle = '#FACC15';
+      ctx.fillRect(4, TILE_SIZE - 19, TILE_SIZE - 8, 2.5);
+      break;
+    }
   }
 
   spriteCache.set(cacheKey, canvas);
@@ -262,14 +326,7 @@ function drawBackground(
   const logicalW = canvasWidth / scale;
   const worldH = LEVEL_ROWS * TILE_SIZE;
 
-  if (world.level.theme !== 'cavern') {
-    for (let i = 0; i < 8; i++) {
-      const cx = ((i * 290 - world.cameraX * 0.25) % (logicalW + 320)) - 80;
-      const drawX = cx < -80 ? cx + logicalW + 320 : cx;
-      const cy = 54 + (i % 3) * 42;
-      drawCloud(ctx, drawX, cy, i % 2 === 0 ? 1.0 : 0.78);
-    }
-  } else {
+  if (world.level.theme === 'cavern') {
     ctx.fillStyle = 'rgba(14, 165, 233, 0.14)';
     for (let i = 0; i < 10; i++) {
       const px = ((i * 220 - world.cameraX * 0.28) % (logicalW + 240)) - 40;
@@ -278,6 +335,24 @@ function drawBackground(
       ctx.fillStyle = 'rgba(56, 189, 248, 0.24)';
       ctx.fillRect(drawX + 6, 68 + (i % 3) * 30, 8, 22);
       ctx.fillStyle = 'rgba(14, 165, 233, 0.14)';
+    }
+  } else if (world.level.theme === 'fortress') {
+    // Ember glow pillars and floating sparks
+    for (let i = 0; i < 10; i++) {
+      const px = ((i * 240 - world.cameraX * 0.28) % (logicalW + 260)) - 40;
+      const drawX = px < -40 ? px + logicalW + 260 : px;
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.12)';
+      ctx.fillRect(drawX, 0, 28, worldH);
+      ctx.fillStyle = 'rgba(251, 146, 60, 0.35)';
+      const sparkY = worldH - 40 - ((world.worldClock * 42 + i * 73) % 280);
+      ctx.fillRect(drawX + 10, sparkY, 4, 4);
+    }
+  } else {
+    for (let i = 0; i < 8; i++) {
+      const cx = ((i * 290 - world.cameraX * 0.25) % (logicalW + 320)) - 80;
+      const drawX = cx < -80 ? cx + logicalW + 320 : cx;
+      const cy = 54 + (i % 3) * 42;
+      drawCloud(ctx, drawX, cy, i % 2 === 0 ? 1.0 : 0.78);
     }
   }
 
@@ -300,9 +375,57 @@ function drawBackground(
   ctx.restore();
 }
 
+function drawGhostPlayer(ctx: CanvasRenderingContext2D, world: WorldState): void {
+  const ghost = sampleGhostAtTime(world.pbGhost, world.runTime);
+  if (!ghost) return;
+
+  const h = ghost.crouching || ghost.form === 'small' ? SMALL_HEIGHT : SUPER_HEIGHT;
+  const cx = ghost.x + 11;
+  const bottomY = ghost.y + h;
+
+  ctx.save();
+  ctx.globalAlpha = 0.42;
+  ctx.translate(cx, bottomY);
+  ctx.scale(ghost.facing, 1);
+
+  if (ghost.bellySliding) {
+    ctx.fillStyle = '#38BDF8';
+    ctx.fillRect(-14, -14, 28, 12);
+    ctx.fillRect(8, -16, 10, 10);
+  } else {
+    ctx.fillStyle = '#0EA5E9';
+    ctx.fillRect(-9, -h + 10, 18, h - 10);
+    ctx.fillStyle = '#BAE6FD';
+    ctx.fillRect(-7, -h, 14, 12);
+    ctx.fillStyle = '#38BDF8';
+    ctx.fillRect(-8, -h - 3, 16, 5);
+  }
+  ctx.restore();
+
+  ctx.save();
+  ctx.globalAlpha = 0.78;
+  ctx.font = 'bold 10px "IBM Plex Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#38BDF8';
+  ctx.fillText('PB', cx, ghost.y - 6);
+  ctx.restore();
+}
+
 function drawPlayer(ctx: CanvasRenderingContext2D, p: PlayerState, clock: number): void {
   if (p.invulnTimer > 0 && Math.floor(clock * 16) % 2 === 0) {
     return;
+  }
+
+  // Speedrunner dash aura / streak when boosting or sprinting at max pace
+  if (p.boostTimer > 0 || Math.abs(p.vx) >= 310) {
+    ctx.save();
+    ctx.fillStyle = p.boostTimer > 0 ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.35)';
+    const dir = p.vx >= 0 ? -1 : 1;
+    const baseX = p.x + (dir === -1 ? -6 : p.width + 6);
+    ctx.fillRect(baseX + dir * 10, p.y + 6, 10, 3);
+    ctx.fillRect(baseX + dir * 18, p.y + 16, 14, 3);
+    ctx.fillRect(baseX + dir * 8, p.y + p.height - 8, 9, 3);
+    ctx.restore();
   }
 
   const cx = p.x + p.width / 2;
@@ -603,6 +726,10 @@ function tileToSpriteKey(tile: TileKind, aboveEmpty: boolean): StaticSpriteKey |
       return 'pipe_bl';
     case 'pipe_br':
       return 'pipe_br';
+    case 'boost':
+      return 'boost';
+    case 'spring':
+      return 'spring';
     default:
       return null;
   }
@@ -613,6 +740,7 @@ export function renderWorld(
   world: WorldState,
   canvasWidth: number,
   canvasHeight: number,
+  showGhost = true,
 ): void {
   const { scale, offsetY, logicalWidth } = computeViewportScale(canvasWidth, canvasHeight);
 
@@ -646,10 +774,10 @@ export function renderWorld(
       const x = c * TILE_SIZE;
       const y = r * TILE_SIZE + bounceY;
 
-      const spriteKey = tileToSpriteKey(
-        tile,
-        r > 0 && world.level.tiles[r - 1][c] === 'empty',
-      );
+      const above = r > 0 ? world.level.tiles[r - 1][c] : 'empty';
+      const showTopCap =
+        above === 'empty' || above === 'boost' || above === 'spring' || above === 'flagpole';
+      const spriteKey = tileToSpriteKey(tile, showTopCap);
       if (spriteKey) {
         const sprite = getTileSprite(world.level.theme, spriteKey);
         if (sprite) {
@@ -666,7 +794,7 @@ export function renderWorld(
         ctx.arc(x + 16, y + 8, 7, 0, Math.PI * 2);
         ctx.fill();
         const flagY = world.player.reachedFlag
-          ? Math.min((LEVEL_ROWS - 4) * TILE_SIZE, y + 14 + world.player.flagSlideTimer * 180)
+          ? Math.min((LEVEL_ROWS - 4) * TILE_SIZE, y + 14 + world.player.flagSlideTimer * 360)
           : y + 14;
         ctx.fillStyle = '#EF4444';
         ctx.beginPath();
@@ -789,6 +917,9 @@ export function renderWorld(
     ctx.fill();
   }
 
+  if (showGhost) {
+    drawGhostPlayer(ctx, world);
+  }
   drawPlayer(ctx, world.player, world.worldClock);
 
   for (const pt of world.particles) {

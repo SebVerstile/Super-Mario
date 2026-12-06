@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { MarioHud, type HudSnapshot } from './components/MarioHud';
 import { MarioModal, type MarioEndSummary } from './components/MarioModal';
-import { MarioTitle } from './components/MarioTitle';
+import { MarioTitle, type LevelPbRecord, type SpeedrunMode } from './components/MarioTitle';
 import { LEVEL_DEFINITIONS, TILE_SIZE } from './game/levels';
 import {
+  computeMedal,
   createWorldState,
   stepWorld,
+  type GhostSample,
   type InputState,
   type WorldState,
 } from './game/physics';
@@ -14,20 +16,37 @@ import { marioAudio } from './utils/marioAudio';
 
 type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
 
-const BEST_SCORE_KEY = 'super_plumber_best_score_v1';
+interface StoredPbEntry extends LevelPbRecord {
+  ghost: GhostSample[];
+}
+
+const LEVEL_PB_KEY = 'super_plumber_pb_v1';
+const FULL_RUN_PB_KEY = 'super_plumber_full_pb_v1';
 const STAR_COINS_KEY = 'super_plumber_star_coins_v1';
 
-function loadBestScore(): number {
+function loadLevelPbs(): Record<string, StoredPbEntry> {
   try {
-    const raw = localStorage.getItem(BEST_SCORE_KEY);
+    const raw = localStorage.getItem(LEVEL_PB_KEY);
     if (raw) {
-      const n = Number(raw);
-      return Number.isFinite(n) ? n : 0;
+      return JSON.parse(raw) as Record<string, StoredPbEntry>;
     }
   } catch {
     // ignore storage failures
   }
-  return 0;
+  return {};
+}
+
+function loadFullRunPb(): number | null {
+  try {
+    const raw = localStorage.getItem(FULL_RUN_PB_KEY);
+    if (raw) {
+      const n = Number(raw);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 function loadSavedStarCoins(): Record<string, [boolean, boolean, boolean]> {
@@ -49,29 +68,49 @@ export default function App() {
   });
 
   const [selectedLevel, setSelectedLevel] = useState(0);
+  const [runMode, setRunMode] = useState<SpeedrunMode>('il');
   const [muted, setMuted] = useState(false);
-  const [bestScore, setBestScore] = useState<number>(loadBestScore);
+  const [showGhost, setShowGhost] = useState(true);
+  const [levelPbs, setLevelPbs] = useState<Record<string, StoredPbEntry>>(loadLevelPbs);
+  const [fullRunPb, setFullRunPb] = useState<number | null>(loadFullRunPb);
   const [savedStarCoins, setSavedStarCoins] = useState<Record<string, [boolean, boolean, boolean]>>(
     loadSavedStarCoins,
   );
   const [endSummary, setEndSummary] = useState<MarioEndSummary | null>(null);
 
-  const [hud, setHud] = useState<HudSnapshot>(() => ({
-    score: 0,
-    coins: 0,
-    lives: 3,
-    worldCode: LEVEL_DEFINITIONS[0].code,
-    timeLeft: LEVEL_DEFINITIONS[0].timeLimit,
-    form: 'small',
-    starActive: false,
-    starCoins: [false, false, false],
-  }));
+  const [hud, setHud] = useState<HudSnapshot>(() => {
+    const first = LEVEL_DEFINITIONS[0];
+    const pb = loadLevelPbs()[first.code]?.bestTimeSeconds ?? null;
+    return {
+      runTime: 0,
+      fullRunTime: null,
+      pbTime: pb,
+      goldTime: first.parTimes.gold,
+      speedPx: 0,
+      boosting: false,
+      coins: 0,
+      lives: 3,
+      worldCode: first.code,
+      form: 'small',
+      starActive: false,
+      starCoins: [false, false, false],
+    };
+  });
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const worldRef = useRef<WorldState>(createWorldState(0));
+  const worldRef = useRef<WorldState>(
+    createWorldState(0, {
+      pbTimeSeconds: loadLevelPbs()[LEVEL_DEFINITIONS[0].code]?.bestTimeSeconds ?? null,
+      pbGhost: loadLevelPbs()[LEVEL_DEFINITIONS[0].code]?.ghost ?? null,
+    }),
+  );
   const phaseRef = useRef<GamePhase>(phase);
   const levelIdxRef = useRef<number>(selectedLevel);
-  const bestScoreRef = useRef<number>(bestScore);
+  const runModeRef = useRef<SpeedrunMode>(runMode);
+  const fullRunAccumRef = useRef<number>(0);
+  const showGhostRef = useRef<boolean>(showGhost);
+  const levelPbsRef = useRef<Record<string, StoredPbEntry>>(levelPbs);
+  const fullRunPbRef = useRef<number | null>(fullRunPb);
 
   const heldKeysRef = useRef<Set<string>>(new Set());
   const touchStateRef = useRef({
@@ -88,24 +127,37 @@ export default function App() {
   const downQueuedRef = useRef(false);
 
   phaseRef.current = phase;
-  bestScoreRef.current = bestScore;
+  runModeRef.current = runMode;
+  showGhostRef.current = showGhost;
+  levelPbsRef.current = levelPbs;
+  fullRunPbRef.current = fullRunPb;
 
   useEffect(() => {
     document.body.dataset.state = phase;
   }, [phase]);
 
   const syncHudFromWorld = useCallback((w: WorldState) => {
-    const roundedScore = Math.round(w.score);
-    const roundedTime = Math.ceil(w.timeLeft);
+    const quantizedTime = Math.floor(w.runTime * 100) / 100;
+    const speedPx = Math.round(Math.abs(w.player.vx));
+    const boosting = w.player.boostTimer > 0;
     const starActive = w.player.starTimer > 0;
     const sc = w.starCoinsCollected;
+    const fullTime =
+      runModeRef.current === 'full'
+        ? Math.floor((fullRunAccumRef.current + w.runTime) * 100) / 100
+        : null;
+
     setHud((prev) => {
       if (
-        prev.score === roundedScore &&
+        prev.runTime === quantizedTime &&
+        prev.fullRunTime === fullTime &&
+        prev.pbTime === w.pbTimeSeconds &&
+        prev.goldTime === w.level.parTimes.gold &&
+        prev.speedPx === speedPx &&
+        prev.boosting === boosting &&
         prev.coins === w.coinCount &&
         prev.lives === w.lives &&
         prev.worldCode === w.level.code &&
-        prev.timeLeft === roundedTime &&
         prev.form === w.player.form &&
         prev.starActive === starActive &&
         prev.starCoins[0] === sc[0] &&
@@ -115,11 +167,15 @@ export default function App() {
         return prev;
       }
       return {
-        score: roundedScore,
+        runTime: quantizedTime,
+        fullRunTime: fullTime,
+        pbTime: w.pbTimeSeconds,
+        goldTime: w.level.parTimes.gold,
+        speedPx,
+        boosting,
         coins: w.coinCount,
         lives: w.lives,
         worldCode: w.level.code,
-        timeLeft: roundedTime,
         form: w.player.form,
         starActive,
         starCoins: [sc[0], sc[1], sc[2]],
@@ -143,35 +199,71 @@ export default function App() {
     downQueuedRef.current = false;
   }, []);
 
-  const saveProgress = useCallback((world: WorldState) => {
-    if (world.score > bestScoreRef.current) {
-      bestScoreRef.current = world.score;
-      setBestScore(world.score);
-      try {
-        localStorage.setItem(BEST_SCORE_KEY, String(world.score));
-      } catch {
-        // ignore
-      }
-    }
+  const saveProgress = useCallback(
+    (world: WorldState, hasNext: boolean): { isNewPb: boolean; isNewFullRunPb: boolean; pbTimeSeconds: number | null; fullRunSeconds: number | null } => {
+      let isNewPb = false;
+      let isNewFullRunPb = false;
+      const code = world.level.code;
+      const existingPb = levelPbsRef.current[code] ?? null;
+      let finalPbTime = existingPb?.bestTimeSeconds ?? null;
 
-    if (world.stageClear) {
-      setSavedStarCoins((prev) => {
-        const existing = prev[world.level.code] ?? [false, false, false];
-        const merged: [boolean, boolean, boolean] = [
-          existing[0] || world.starCoinsCollected[0],
-          existing[1] || world.starCoinsCollected[1],
-          existing[2] || world.starCoinsCollected[2],
-        ];
-        const updated = { ...prev, [world.level.code]: merged };
-        try {
-          localStorage.setItem(STAR_COINS_KEY, JSON.stringify(updated));
-        } catch {
-          // ignore
+      if (world.stageClear) {
+        const cleanTime = Number(world.runTime.toFixed(2));
+        if (!existingPb || cleanTime < existingPb.bestTimeSeconds) {
+          isNewPb = true;
+          finalPbTime = cleanTime;
+          const updatedEntry: StoredPbEntry = {
+            bestTimeSeconds: cleanTime,
+            ghost: world.ghostRecording,
+          };
+          const nextMap = { ...levelPbsRef.current, [code]: updatedEntry };
+          levelPbsRef.current = nextMap;
+          setLevelPbs(nextMap);
+          try {
+            localStorage.setItem(LEVEL_PB_KEY, JSON.stringify(nextMap));
+          } catch {
+            // ignore
+          }
         }
-        return updated;
-      });
-    }
-  }, []);
+
+        setSavedStarCoins((prev) => {
+          const existing = prev[code] ?? [false, false, false];
+          const merged: [boolean, boolean, boolean] = [
+            existing[0] || world.starCoinsCollected[0],
+            existing[1] || world.starCoinsCollected[1],
+            existing[2] || world.starCoinsCollected[2],
+          ];
+          const updated = { ...prev, [code]: merged };
+          try {
+            localStorage.setItem(STAR_COINS_KEY, JSON.stringify(updated));
+          } catch {
+            // ignore
+          }
+          return updated;
+        });
+      }
+
+      let fullRunSeconds: number | null = null;
+      if (runModeRef.current === 'full') {
+        fullRunSeconds = Number((fullRunAccumRef.current + world.runTime).toFixed(2));
+        if (world.stageClear && !hasNext) {
+          if (fullRunPbRef.current === null || fullRunSeconds < fullRunPbRef.current) {
+            isNewFullRunPb = true;
+            fullRunPbRef.current = fullRunSeconds;
+            setFullRunPb(fullRunSeconds);
+            try {
+              localStorage.setItem(FULL_RUN_PB_KEY, String(fullRunSeconds));
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      return { isNewPb, isNewFullRunPb, pbTimeSeconds: finalPbTime, fullRunSeconds };
+    },
+    [],
+  );
 
   const launchLevel = useCallback(
     (
@@ -189,7 +281,16 @@ export default function App() {
       clearInputs();
       levelIdxRef.current = levelIdx;
       setSelectedLevel(levelIdx);
-      const nextWorld = createWorldState(levelIdx, carry);
+      const lvlCode = LEVEL_DEFINITIONS[levelIdx]?.code ?? LEVEL_DEFINITIONS[0].code;
+      const pbEntry = levelPbsRef.current[lvlCode];
+      const nextWorld = createWorldState(levelIdx, {
+        score: carry?.score,
+        coinCount: carry?.coinCount,
+        lives: carry?.lives,
+        form: carry?.form,
+        pbTimeSeconds: pbEntry?.bestTimeSeconds ?? null,
+        pbGhost: pbEntry?.ghost ?? null,
+      });
       worldRef.current = nextWorld;
       setEndSummary(null);
       syncHudFromWorld(nextWorld);
@@ -202,17 +303,31 @@ export default function App() {
 
   const startFromTitle = useCallback(() => {
     marioAudio.play('coin');
-    launchLevel(selectedLevel);
+    if (runModeRef.current === 'full') {
+      fullRunAccumRef.current = 0;
+      launchLevel(0);
+    } else {
+      fullRunAccumRef.current = 0;
+      launchLevel(selectedLevel);
+    }
   }, [launchLevel, selectedLevel]);
 
   const restartCurrentLevel = useCallback(() => {
     marioAudio.play('coin');
+    if (runModeRef.current === 'full' && (phaseRef.current === 'gameover' && endSummary?.outcome === 'campaign_win')) {
+      fullRunAccumRef.current = 0;
+      launchLevel(0);
+      return;
+    }
     launchLevel(levelIdxRef.current);
-  }, [launchLevel]);
+  }, [endSummary?.outcome, launchLevel]);
 
   const advanceToNextLevel = useCallback(() => {
     const nextIdx = levelIdxRef.current + 1;
     const prev = worldRef.current;
+    if (runModeRef.current === 'full') {
+      fullRunAccumRef.current += prev.runTime;
+    }
     if (nextIdx < LEVEL_DEFINITIONS.length) {
       launchLevel(nextIdx, {
         score: prev.score,
@@ -221,13 +336,19 @@ export default function App() {
         form: prev.player.form,
       });
     } else {
+      fullRunAccumRef.current = 0;
       launchLevel(0);
     }
   }, [launchLevel]);
 
   const returnToTitle = useCallback(() => {
     clearInputs();
-    worldRef.current = createWorldState(selectedLevel);
+    fullRunAccumRef.current = 0;
+    const pbEntry = levelPbsRef.current[LEVEL_DEFINITIONS[selectedLevel]?.code ?? '1-1'];
+    worldRef.current = createWorldState(selectedLevel, {
+      pbTimeSeconds: pbEntry?.bestTimeSeconds ?? null,
+      pbGhost: pbEntry?.ghost ?? null,
+    });
     setEndSummary(null);
     document.body.dataset.state = 'title';
     phaseRef.current = 'title';
@@ -252,6 +373,10 @@ export default function App() {
 
   const toggleMute = useCallback(() => {
     setMuted(marioAudio.toggleMuted());
+  }, []);
+
+  const toggleGhost = useCallback(() => {
+    setShowGhost((prev) => !prev);
   }, []);
 
   const handleTouchControl = useCallback(
@@ -294,6 +419,14 @@ export default function App() {
         if (currentPhase === 'playing' || currentPhase === 'paused' || currentPhase === 'gameover') {
           e.preventDefault();
           restartCurrentLevel();
+        }
+        return;
+      }
+
+      if (e.key === 'g' || e.key === 'G') {
+        if (currentPhase === 'playing' || currentPhase === 'paused') {
+          e.preventDefault();
+          toggleGhost();
         }
         return;
       }
@@ -347,7 +480,7 @@ export default function App() {
       window.removeEventListener('blur', clearInputs);
       document.removeEventListener('visibilitychange', clearInputs);
     };
-  }, [clearInputs, restartCurrentLevel, startFromTitle, toggleMute, togglePause]);
+  }, [clearInputs, restartCurrentLevel, startFromTitle, toggleGhost, toggleMute, togglePause]);
 
   // Single-mount Canvas2D + ResizeObserver + 60Hz Loop
   useEffect(() => {
@@ -388,7 +521,7 @@ export default function App() {
       if (currentPhase === 'title') {
         world.worldClock += clampedDt;
         const maxCam = Math.max(0, world.level.cols * TILE_SIZE - logicalWidth);
-        world.cameraX = ((world.worldClock * 36) % Math.max(1, maxCam * 0.6));
+        world.cameraX = ((world.worldClock * 42) % Math.max(1, maxCam * 0.6));
       } else if (currentPhase === 'playing') {
         const keys = heldKeysRef.current;
         const touch = touchStateRef.current;
@@ -419,9 +552,12 @@ export default function App() {
         stepWorld(world, input, clampedDt, logicalWidth, (sfx) => marioAudio.play(sfx));
 
         if (world.stageClear || world.gameOver) {
-          saveProgress(world);
+          const hasNext =
+            runModeRef.current === 'full'
+              ? levelIdxRef.current + 1 < LEVEL_DEFINITIONS.length
+              : levelIdxRef.current + 1 < LEVEL_DEFINITIONS.length;
+          const saved = saveProgress(world, hasNext);
           syncHudFromWorld(world);
-          const hasNext = levelIdxRef.current + 1 < LEVEL_DEFINITIONS.length;
           setEndSummary({
             outcome: world.gameOver
               ? 'game_over'
@@ -430,22 +566,32 @@ export default function App() {
                 : 'campaign_win',
             worldCode: world.level.code,
             worldName: world.level.name,
-            score: world.score,
-            coins: world.coinCount,
+            runTimeSeconds: world.runTime,
+            pbTimeSeconds: saved.pbTimeSeconds,
+            isNewPb: saved.isNewPb,
+            medal: world.stageClear ? computeMedal(world.runTime, world.level.parTimes) : 'none',
+            goldTargetSeconds: world.level.parTimes.gold,
+            fullRunSeconds: saved.fullRunSeconds,
+            isNewFullRunPb: saved.isNewFullRunPb,
             starCoins: [...world.starCoinsCollected] as [boolean, boolean, boolean],
-            bestScore: Math.max(bestScoreRef.current, world.score),
             hasNextLevel: hasNext,
           });
           document.body.dataset.state = 'gameover';
           phaseRef.current = 'gameover';
           setPhase('gameover');
-        } else if (now - lastHudSync > 90) {
+        } else if (now - lastHudSync > 38) {
           lastHudSync = now;
           syncHudFromWorld(world);
         }
       }
 
-      renderWorld(ctx, world, canvasCssWidth, canvasCssHeight);
+      renderWorld(
+        ctx,
+        world,
+        canvasCssWidth,
+        canvasCssHeight,
+        currentPhase !== 'title' && showGhostRef.current,
+      );
       rafId = window.requestAnimationFrame(frame);
     };
 
@@ -468,11 +614,19 @@ export default function App() {
       {phase === 'title' && (
         <MarioTitle
           selectedLevel={selectedLevel}
+          runMode={runMode}
+          onSelectRunMode={setRunMode}
           onSelectLevel={(idx) => {
             setSelectedLevel(idx);
-            worldRef.current = createWorldState(idx);
+            const code = LEVEL_DEFINITIONS[idx]?.code ?? '1-1';
+            const pb = levelPbs[code];
+            worldRef.current = createWorldState(idx, {
+              pbTimeSeconds: pb?.bestTimeSeconds ?? null,
+              pbGhost: pb?.ghost ?? null,
+            });
           }}
-          bestScore={bestScore}
+          levelPbs={levelPbs}
+          fullRunPbSeconds={fullRunPb}
           savedStarCoins={savedStarCoins}
           onStart={startFromTitle}
         />
@@ -482,6 +636,8 @@ export default function App() {
         <MarioHud
           hud={hud}
           muted={muted}
+          showGhost={showGhost}
+          onToggleGhost={toggleGhost}
           onToggleMute={toggleMute}
           onTogglePause={togglePause}
           onRestart={restartCurrentLevel}

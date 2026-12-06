@@ -22,7 +22,9 @@ export type MarioSfx =
   | 'stageClear'
   | 'gameOver'
   | 'pause'
-  | 'oneUp';
+  | 'oneUp'
+  | 'boost'
+  | 'spring';
 
 class MarioAudioEngine {
   private ctx: AudioContext | null = null;
@@ -185,6 +187,14 @@ class MarioAudioEngine {
       case 'pause':
         this.tone(659.25, 0.06, 'square', 0.045, 0);
         this.tone(523.25, 0.08, 'square', 0.045, 0.06);
+        break;
+      case 'boost':
+        this.tone(380, 0.09, 'triangle', 0.06, 0, 960);
+        this.tone(560, 0.14, 'sine', 0.05, 0.04, 1280);
+        break;
+      case 'spring':
+        this.tone(240, 0.12, 'triangle', 0.065, 0, 880);
+        this.tone(360, 0.14, 'square', 0.045, 0.03, 1080);
         break;
     }
   }

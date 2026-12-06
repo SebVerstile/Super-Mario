@@ -2,7 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { LEVEL_DEFINITIONS, TILE_SIZE, parseLevel } from './levels';
 import {
+  BOOST_SPEED,
+  SPRINT_SPEED,
+  computeMedal,
   createWorldState,
+  formatSpeedrunTime,
+  sampleGhostAtTime,
   setPlayerForm,
   stepWorld,
   triggerPowBlock,
@@ -21,26 +26,30 @@ const IDLE_INPUT: InputState = {
   downJustPressed: false,
 };
 
-test('all 3 levels parse cleanly with 120 columns, 3 Star Coins, enemies, and flagpole', () => {
+test('all 6 levels parse cleanly with 120 columns, 3 Star Coins, par times, enemies, and flagpole', () => {
+  assert.equal(LEVEL_DEFINITIONS.length, 6);
   for (let i = 0; i < LEVEL_DEFINITIONS.length; i++) {
     const lvl = parseLevel(i);
     assert.equal(lvl.cols, 120);
     assert.equal(lvl.rows, 15);
     assert.equal(lvl.starCoins.length, 3, `Level ${lvl.code} must have 3 Star Coins`);
-    assert.ok(lvl.enemies.length >= 4);
+    assert.ok(lvl.enemies.length >= 4, `Level ${lvl.code} must have at least 4 enemies`);
     assert.ok(lvl.flagCol > 100);
+    assert.ok(lvl.parTimes.gold < lvl.parTimes.silver && lvl.parTimes.silver < lvl.parTimes.bronze);
   }
 });
 
-test('player spawns safely and survives 4 seconds with zero input', () => {
-  const world = createWorldState(0);
-  const startLives = world.lives;
-  for (let i = 0; i < 240; i++) {
-    stepWorld(world, IDLE_INPUT, 1 / 60, 800);
+test('player spawns safely and survives 4 seconds with zero input across all 6 worlds', () => {
+  for (let idx = 0; idx < LEVEL_DEFINITIONS.length; idx++) {
+    const world = createWorldState(idx);
+    const startLives = world.lives;
+    for (let i = 0; i < 240; i++) {
+      stepWorld(world, IDLE_INPUT, 1 / 60, 800);
+    }
+    assert.equal(world.gameOver, false, `World ${world.level.code} should survive idle`);
+    assert.equal(world.lives, startLives, `World ${world.level.code} should not lose lives idle`);
+    assert.equal(world.player.onGround, true, `World ${world.level.code} should land on ground`);
   }
-  assert.equal(world.gameOver, false);
-  assert.equal(world.lives, startLives);
-  assert.equal(world.player.onGround, true);
 });
 
 test('wall slide slows descent and wall jump kicks away from solid wall', () => {
@@ -156,4 +165,53 @@ test('collecting a Star Coin updates starCoinsCollected and score', () => {
   stepWorld(world, IDLE_INPUT, 1 / 60, 800);
   assert.equal(world.starCoinsCollected[0], true);
   assert.equal(world.score, 1000);
+});
+
+test('boost pad launches above sprint speed and spring pad launches high upward', () => {
+  const world = createWorldState(0);
+  world.level.tiles[11][8] = 'boost';
+  world.level.tiles[11][12] = 'spring';
+
+  world.player.x = 8 * TILE_SIZE + 4;
+  world.player.y = 12 * TILE_SIZE - world.player.height;
+  stepWorld(world, { ...IDLE_INPUT, right: true, sprint: true }, 1 / 60, 800);
+  assert.ok(world.player.boostTimer > 0.5);
+  assert.ok(world.player.vx >= BOOST_SPEED - 1 && world.player.vx > SPRINT_SPEED);
+
+  world.player.x = 12 * TILE_SIZE + 4;
+  world.player.y = 12 * TILE_SIZE - world.player.height;
+  stepWorld(world, { ...IDLE_INPUT, jumpHeld: true }, 1 / 60, 800);
+  assert.ok(world.player.vy <= -750, 'Spring pad with jumpHeld should launch high upward');
+});
+
+test('speedrun timer records ghost samples, freezes on flagpole, and computes medals/format', () => {
+  const world = createWorldState(0);
+  for (let i = 0; i < 12; i++) {
+    stepWorld(world, { ...IDLE_INPUT, right: true, sprint: true }, 1 / 60, 800);
+  }
+  assert.ok(world.runTime > 0.15);
+  assert.ok(world.ghostRecording.length >= 4);
+
+  const sampled = sampleGhostAtTime(world.ghostRecording, 0.08);
+  assert.ok(sampled !== null && sampled.x >= world.ghostRecording[0].x);
+
+  // Touch flagpole
+  world.player.x = world.level.flagCol * TILE_SIZE + 4;
+  world.player.y = 8 * TILE_SIZE;
+  stepWorld(world, IDLE_INPUT, 1 / 60, 800);
+  assert.equal(world.player.reachedFlag, true);
+  const frozenTime = world.runTime;
+
+  for (let i = 0; i < 40; i++) {
+    stepWorld(world, IDLE_INPUT, 1 / 60, 800);
+  }
+  assert.equal(world.runTime, frozenTime, 'runTime must freeze when touching flagpole');
+  assert.equal(world.stageClear, true);
+
+  assert.equal(computeMedal(14.0, world.level.parTimes), 'gold');
+  assert.equal(computeMedal(17.5, world.level.parTimes), 'silver');
+  assert.equal(computeMedal(24.0, world.level.parTimes), 'bronze');
+  assert.equal(computeMedal(35.0, world.level.parTimes), 'none');
+  assert.equal(formatSpeedrunTime(14.05), '14.05s');
+  assert.equal(formatSpeedrunTime(75.25), '01:15.25');
 });

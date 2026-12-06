@@ -1,12 +1,16 @@
 import React from 'react';
-import type { PlayerForm } from '../game/physics';
+import { formatSpeedrunTime, type PlayerForm } from '../game/physics';
 
 export interface HudSnapshot {
-  score: number;
+  runTime: number;
+  fullRunTime: number | null;
+  pbTime: number | null;
+  goldTime: number;
+  speedPx: number;
+  boosting: boolean;
   coins: number;
   lives: number;
   worldCode: string;
-  timeLeft: number;
   form: PlayerForm;
   starActive: boolean;
   starCoins: [boolean, boolean, boolean];
@@ -15,6 +19,8 @@ export interface HudSnapshot {
 interface MarioHudProps {
   hud: HudSnapshot;
   muted: boolean;
+  showGhost: boolean;
+  onToggleGhost: () => void;
   onToggleMute: () => void;
   onTogglePause: () => void;
   onRestart: () => void;
@@ -33,38 +39,74 @@ const FORM_LABEL: Record<PlayerForm, string> = {
 export const MarioHud: React.FC<MarioHudProps> = ({
   hud,
   muted,
+  showGhost,
+  onToggleGhost,
   onToggleMute,
   onTogglePause,
   onRestart,
   onTouchControl,
 }) => {
   const powerLabel = hud.starActive ? 'STAR' : FORM_LABEL[hud.form];
+  const delta = hud.pbTime !== null ? hud.runTime - hud.pbTime : null;
 
   return (
     <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-3 sm:p-5">
       {/* Top Perimeter Clusters */}
-      <div className="flex items-start justify-between gap-4">
-        {/* Top-Left Readouts */}
-        <div className="flex flex-wrap items-center gap-3.5 sm:gap-6 arcade-text-shadow">
+      <div className="flex items-start justify-between gap-3">
+        {/* Top-Left Speedrun Readouts */}
+        <div className="flex flex-wrap items-center gap-3 sm:gap-5 arcade-text-shadow">
           <div>
-            <div className="text-[11px] font-bold tracking-wider uppercase text-slate-200">
-              Score
+            <div className="text-[11px] font-bold tracking-wider uppercase text-slate-200 flex items-center gap-1.5">
+              <span>Split</span>
+              {delta !== null && (
+                <span
+                  className={`font-mono text-[11px] font-bold tabular-nums ${
+                    delta <= 0 ? 'text-emerald-300' : 'text-rose-300'
+                  }`}
+                >
+                  {delta <= 0 ? `-${Math.abs(delta).toFixed(2)}s` : `+${delta.toFixed(2)}s`}
+                </span>
+              )}
             </div>
             <div className="font-mono text-xl sm:text-2xl font-bold text-white tabular-nums leading-none">
-              {String(Math.round(hud.score)).padStart(6, '0')}
+              {formatSpeedrunTime(hud.runTime)}
+            </div>
+          </div>
+
+          {hud.fullRunTime !== null && (
+            <div>
+              <div className="text-[11px] font-bold tracking-wider uppercase text-amber-200">
+                Full Run
+              </div>
+              <div className="font-mono text-xl sm:text-2xl font-bold text-amber-300 tabular-nums leading-none">
+                {formatSpeedrunTime(hud.fullRunTime)}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <div className="text-[11px] font-bold tracking-wider uppercase text-slate-200">
+              Speed
+            </div>
+            <div
+              className={`font-mono text-xl sm:text-2xl font-bold tabular-nums leading-none ${
+                hud.boosting
+                  ? 'text-cyan-300'
+                  : hud.speedPx >= 295
+                    ? 'text-amber-300'
+                    : 'text-white'
+              }`}
+            >
+              {String(hud.speedPx).padStart(3, '0')}
             </div>
           </div>
 
           <div>
             <div className="text-[11px] font-bold tracking-wider uppercase text-slate-200">
-              Coins
+              World
             </div>
-            <div className="font-mono text-xl sm:text-2xl font-bold text-amber-300 tabular-nums leading-none flex items-center gap-1.5">
-              <svg viewBox="0 0 16 16" className="w-4 h-4 shrink-0" aria-hidden="true">
-                <ellipse cx="8" cy="8" rx="6" ry="7" fill="#FACC15" stroke="#0F172A" strokeWidth="1.5" />
-                <rect x="7" y="4" width="2" height="8" fill="#FEF9C3" />
-              </svg>
-              <span>{String(hud.coins).padStart(2, '0')}</span>
+            <div className="font-mono text-xl sm:text-2xl font-bold text-white tabular-nums leading-none">
+              {hud.worldCode}
             </div>
           </div>
 
@@ -72,7 +114,10 @@ export const MarioHud: React.FC<MarioHudProps> = ({
             <div className="text-[11px] font-bold tracking-wider uppercase text-slate-200">
               Star Coins
             </div>
-            <div className="flex items-center gap-1 pt-0.5" aria-label={`Star Coins: ${hud.starCoins.filter(Boolean).length} of 3`}>
+            <div
+              className="flex items-center gap-1 pt-0.5"
+              aria-label={`Star Coins: ${hud.starCoins.filter(Boolean).length} of 3`}
+            >
               {hud.starCoins.map((collected, idx) => (
                 <svg key={idx} viewBox="0 0 20 20" className="w-5 h-5" aria-hidden="true">
                   <circle
@@ -89,15 +134,6 @@ export const MarioHud: React.FC<MarioHudProps> = ({
                   />
                 </svg>
               ))}
-            </div>
-          </div>
-
-          <div>
-            <div className="text-[11px] font-bold tracking-wider uppercase text-slate-200">
-              World
-            </div>
-            <div className="font-mono text-xl sm:text-2xl font-bold text-white tabular-nums leading-none">
-              {hud.worldCode}
             </div>
           </div>
 
@@ -122,22 +158,36 @@ export const MarioHud: React.FC<MarioHudProps> = ({
           )}
         </div>
 
-        {/* Top-Right Time & Square Utility Buttons */}
-        <div className="flex items-start gap-3 sm:gap-5">
-          <div className="text-right arcade-text-shadow">
+        {/* Top-Right Target Time & Square Utility Buttons */}
+        <div className="flex items-start gap-2.5 sm:gap-4">
+          <div className="text-right arcade-text-shadow hidden sm:block">
             <div className="text-[11px] font-bold tracking-wider uppercase text-slate-200">
-              Time
+              {hud.pbTime !== null ? 'Personal Best' : 'Gold Target'}
             </div>
-            <div
-              className={`font-mono text-xl sm:text-2xl font-bold tabular-nums leading-none ${
-                hud.timeLeft <= 40 ? 'text-rose-400' : 'text-white'
-              }`}
-            >
-              {String(Math.ceil(hud.timeLeft)).padStart(3, '0')}
+            <div className="font-mono text-xl sm:text-2xl font-bold text-amber-300 tabular-nums leading-none">
+              {formatSpeedrunTime(hud.pbTime ?? hud.goldTime)}
             </div>
           </div>
 
           <div className="pointer-events-auto flex items-center gap-1.5">
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-label={showGhost ? 'Hide PB Ghost' : 'Show PB Ghost'}
+              title="Toggle PB Ghost (G)"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleGhost();
+              }}
+              className={`w-9 h-9 border-2 flex items-center justify-center cursor-pointer font-mono text-xs font-bold ${
+                showGhost
+                  ? 'bg-sky-700/90 hover:bg-sky-600 border-sky-200 text-white'
+                  : 'bg-[#0f172a]/85 hover:bg-[#1e293b] border-slate-400 text-slate-400'
+              }`}
+            >
+              PB
+            </button>
+
             <button
               type="button"
               tabIndex={-1}
@@ -180,7 +230,7 @@ export const MarioHud: React.FC<MarioHudProps> = ({
               type="button"
               tabIndex={-1}
               aria-label="Restart level"
-              title="Restart (R)"
+              title="Instant Restart (R)"
               onClick={(e) => {
                 e.currentTarget.blur();
                 onRestart();

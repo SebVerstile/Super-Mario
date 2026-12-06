@@ -3,6 +3,7 @@ import {
   TILE_SIZE,
   parseLevel,
   type EnemyKind,
+  type ParTimes,
   type ParsedLevel,
   type TileKind,
 } from './levels';
@@ -52,6 +53,8 @@ export interface PlayerState {
   animDist: number;
   squashX: number;
   squashY: number;
+  boostTimer: number;
+  springCooldown: number;
   reachedFlag: boolean;
   flagSlideTimer: number;
 }
@@ -154,6 +157,19 @@ export interface Particle {
   gravity: number;
 }
 
+export type SpeedrunMedal = 'gold' | 'silver' | 'bronze' | 'none';
+
+export interface GhostSample {
+  t: number;
+  x: number;
+  y: number;
+  facing: 1 | -1;
+  form: PlayerForm;
+  crouching: boolean;
+  bellySliding: boolean;
+  spinning: boolean;
+}
+
 export interface WorldState {
   level: ParsedLevel;
   player: PlayerState;
@@ -173,6 +189,12 @@ export interface WorldState {
   coinCount: number;
   lives: number;
   timeLeft: number;
+  runTime: number;
+  checkpointTime: number | null;
+  pbTimeSeconds: number | null;
+  pbGhost: GhostSample[] | null;
+  ghostRecording: GhostSample[];
+  ghostSampleTimer: number;
   worldClock: number;
   hitstopTimer: number;
   shakeTrauma: number;
@@ -188,11 +210,61 @@ export const DOUBLE_JUMP_VELOCITY = -685;
 export const TRIPLE_JUMP_VELOCITY = -765;
 export const WALK_SPEED = 215;
 export const SPRINT_SPEED = 315;
+export const BOOST_SPEED = 465;
 export const PLAYER_WIDTH = 22;
 export const SMALL_HEIGHT = 28;
 export const SUPER_HEIGHT = 44;
 
 const PARTICLE_POOL_SIZE = 160;
+const GHOST_SAMPLE_INTERVAL = 0.05;
+const MAX_GHOST_SAMPLES = 3600;
+
+export function formatSpeedrunTime(seconds: number): string {
+  const safe = Math.max(0, seconds);
+  const mins = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  const centis = Math.floor((safe * 100) % 100);
+  if (mins > 0) {
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(centis).padStart(2, '0')}`;
+  }
+  return `${String(secs).padStart(2, '0')}.${String(centis).padStart(2, '0')}s`;
+}
+
+export function computeMedal(timeSeconds: number, parTimes: ParTimes): SpeedrunMedal {
+  if (timeSeconds <= parTimes.gold) return 'gold';
+  if (timeSeconds <= parTimes.silver) return 'silver';
+  if (timeSeconds <= parTimes.bronze) return 'bronze';
+  return 'none';
+}
+
+export function sampleGhostAtTime(ghost: GhostSample[] | null, t: number): GhostSample | null {
+  if (!ghost || ghost.length === 0) return null;
+  if (t <= ghost[0].t) return ghost[0];
+  const last = ghost[ghost.length - 1];
+  if (t >= last.t) return last;
+
+  let lo = 0;
+  let hi = ghost.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (ghost[mid].t <= t) lo = mid;
+    else hi = mid;
+  }
+  const a = ghost[lo];
+  const b = ghost[hi];
+  const span = Math.max(0.0001, b.t - a.t);
+  const alpha = (t - a.t) / span;
+  return {
+    t,
+    x: a.x + (b.x - a.x) * alpha,
+    y: a.y + (b.y - a.y) * alpha,
+    facing: alpha < 0.5 ? a.facing : b.facing,
+    form: alpha < 0.5 ? a.form : b.form,
+    crouching: alpha < 0.5 ? a.crouching : b.crouching,
+    bellySliding: alpha < 0.5 ? a.bellySliding : b.bellySliding,
+    spinning: alpha < 0.5 ? a.spinning : b.spinning,
+  };
+}
 
 export function isSolidTile(tile: TileKind): boolean {
   return (
@@ -264,7 +336,14 @@ export function addPopup(world: WorldState, x: number, y: number, text: string):
 
 export function createWorldState(
   levelIndex: number,
-  carry?: { score: number; coinCount: number; lives: number; form: PlayerForm },
+  carry?: {
+    score?: number;
+    coinCount?: number;
+    lives?: number;
+    form?: PlayerForm;
+    pbTimeSeconds?: number | null;
+    pbGhost?: GhostSample[] | null;
+  },
 ): WorldState {
   const level = parseLevel(levelIndex);
   const form = carry?.form ?? 'small';
@@ -362,6 +441,8 @@ export function createWorldState(
       animDist: 0,
       squashX: 1,
       squashY: 1,
+      boostTimer: 0,
+      springCooldown: 0,
       reachedFlag: false,
       flagSlideTimer: 0,
     },
@@ -381,6 +462,23 @@ export function createWorldState(
     coinCount: carry?.coinCount ?? 0,
     lives: carry?.lives ?? 3,
     timeLeft: level.timeLimit,
+    runTime: 0,
+    checkpointTime: null,
+    pbTimeSeconds: carry?.pbTimeSeconds ?? null,
+    pbGhost: carry?.pbGhost ?? null,
+    ghostRecording: [
+      {
+        t: 0,
+        x: spawnX,
+        y: spawnY,
+        facing: 1,
+        form,
+        crouching: false,
+        bellySliding: false,
+        spinning: false,
+      },
+    ],
+    ghostSampleTimer: 0,
     worldClock: 0,
     hitstopTimer: 0,
     shakeTrauma: 0,
@@ -712,13 +810,29 @@ export function stepWorld(
     p.flagSlideTimer += dt;
     const groundY = (LEVEL_ROWS - 3) * TILE_SIZE - p.height;
     if (p.y < groundY) {
-      p.y = Math.min(groundY, p.y + 220 * dt);
-    } else if (p.flagSlideTimer > 1.0) {
+      p.y = Math.min(groundY, p.y + 420 * dt);
+    } else if (p.flagSlideTimer > 0.45) {
       world.stageClear = true;
       world.score += Math.round(world.timeLeft) * 10;
       onSfx?.('stageClear');
     }
     return;
+  }
+
+  world.runTime += dt;
+  world.ghostSampleTimer += dt;
+  if (world.ghostSampleTimer >= GHOST_SAMPLE_INTERVAL && world.ghostRecording.length < MAX_GHOST_SAMPLES) {
+    world.ghostSampleTimer -= GHOST_SAMPLE_INTERVAL;
+    world.ghostRecording.push({
+      t: Number(world.runTime.toFixed(3)),
+      x: Math.round(p.x * 10) / 10,
+      y: Math.round(p.y * 10) / 10,
+      facing: p.facing,
+      form: p.form,
+      crouching: p.crouching,
+      bellySliding: p.bellySliding,
+      spinning: p.spinTimer > 0,
+    });
   }
 
   world.timeLeft = Math.max(0, world.timeLeft - dt);
@@ -740,6 +854,8 @@ export function stepWorld(
   p.fireCooldown = Math.max(0, p.fireCooldown - dt);
   p.spinTimer = Math.max(0, p.spinTimer - dt);
   p.propellerTimer = Math.max(0, p.propellerTimer - dt);
+  p.boostTimer = Math.max(0, p.boostTimer - dt);
+  p.springCooldown = Math.max(0, p.springCooldown - dt);
   if (p.onGround) {
     p.tripleJumpWindow = Math.max(0, p.tripleJumpWindow - dt);
     if (p.tripleJumpWindow === 0) p.jumpStreak = 0;
@@ -834,25 +950,34 @@ export function stepWorld(
       p.vy = 860;
     }
   } else {
-    const maxSpeed = p.bellySliding
-      ? 355
+    const baseMax = p.bellySliding
+      ? 360
       : input.sprint
         ? SPRINT_SPEED
         : p.crouching
           ? 90
           : WALK_SPEED;
-    const accel = p.onGround ? (p.crouching ? 420 : 1520) : 1080;
-    const friction = p.bellySliding ? 260 : p.onGround ? 1420 : 300;
+    const maxSpeed = p.boostTimer > 0 ? Math.max(baseMax, BOOST_SPEED) : baseMax;
+    const accel = p.onGround ? (p.crouching ? 420 : 1650) : 1140;
+    const friction = p.bellySliding ? 240 : p.onGround ? 1420 : 220;
 
     if (p.bellySliding) {
       if (p.vx > 0) p.vx = Math.max(120, p.vx - friction * dt);
       else if (p.vx < 0) p.vx = Math.min(-120, p.vx + friction * dt);
       if (Math.abs(p.vx) <= 125) p.bellySliding = false;
     } else if (input.left && !input.right && (!p.crouching || !p.onGround)) {
-      p.vx = Math.max(-maxSpeed, p.vx - accel * dt);
+      if (p.vx < -maxSpeed && !p.onGround) {
+        p.vx = Math.min(-maxSpeed, p.vx + 220 * dt);
+      } else {
+        p.vx = Math.max(-maxSpeed, p.vx - accel * dt);
+      }
       p.facing = -1;
     } else if (input.right && !input.left && (!p.crouching || !p.onGround)) {
-      p.vx = Math.min(maxSpeed, p.vx + accel * dt);
+      if (p.vx > maxSpeed && !p.onGround) {
+        p.vx = Math.max(maxSpeed, p.vx - 220 * dt);
+      } else {
+        p.vx = Math.min(maxSpeed, p.vx + accel * dt);
+      }
       p.facing = 1;
     } else {
       if (p.vx > 0) p.vx = Math.max(0, p.vx - friction * dt);
@@ -1080,15 +1205,50 @@ export function stepWorld(
     }
   }
 
-  // Checkpoint check (also grows Small -> Super like NSMBWii!)
+  // Dash Boost Pads (>) & High-Bounce Spring Pads (^)
+  const padLeftCol = Math.floor((p.x + 3) / TILE_SIZE);
+  const padRightCol = Math.floor((p.x + p.width - 3) / TILE_SIZE);
+  const padTopRow = Math.floor((p.y + 4) / TILE_SIZE);
+  const padBottomRow = Math.floor((p.y + p.height - 2) / TILE_SIZE);
+  for (let r = padTopRow; r <= padBottomRow; r++) {
+    for (let c = padLeftCol; c <= padRightCol; c++) {
+      const padTile = getTileAt(world.level, c, r);
+      if (padTile === 'boost') {
+        const wasBoosting = p.boostTimer > 0.45;
+        p.boostTimer = 0.72;
+        const dir: 1 | -1 = input.left && !input.right ? -1 : 1;
+        p.facing = dir;
+        p.vx = dir * Math.max(Math.abs(p.vx), BOOST_SPEED);
+        if (!wasBoosting) {
+          spawnParticles(world, p.x + p.width / 2, p.y + p.height - 4, 8, '#38BDF8', 160, 260, 4);
+          onSfx?.('boost');
+        }
+      } else if (padTile === 'spring' && p.springCooldown <= 0) {
+        p.springCooldown = 0.14;
+        p.vy = input.jumpHeld ? -820 : -735;
+        p.onGround = false;
+        p.coyoteTimer = 0;
+        p.groundPounding = false;
+        p.airSpinUsed = false;
+        p.propellerUsed = false;
+        p.squashX = 0.78;
+        p.squashY = 1.24;
+        spawnParticles(world, c * TILE_SIZE + TILE_SIZE / 2, (r + 1) * TILE_SIZE - 4, 10, '#FACC15', 170, 320, 4);
+        onSfx?.('spring');
+      }
+    }
+  }
+
+  // Checkpoint check (also grows Small -> Super and records split time)
   if (!world.checkpointReached && p.x >= world.level.checkpointCol * TILE_SIZE) {
     world.checkpointReached = true;
+    world.checkpointTime = world.runTime;
     if (p.form === 'small') setPlayerForm(p, 'super');
-    addPopup(world, p.x, p.y - 12, 'CHECKPOINT!');
+    addPopup(world, p.x, p.y - 12, `CP ${formatSpeedrunTime(world.runTime)}`);
     onSfx?.('powerup');
   }
 
-  // Flagpole check
+  // Flagpole check (freezes speedrun split time immediately!)
   const flagX = world.level.flagCol * TILE_SIZE + 8;
   if (p.x + p.width >= flagX && p.x <= flagX + 18) {
     p.reachedFlag = true;
@@ -1096,9 +1256,21 @@ export function stepWorld(
     p.vx = 0;
     p.vy = 0;
     p.x = flagX - p.width + 6;
+    if (world.ghostRecording.length < MAX_GHOST_SAMPLES) {
+      world.ghostRecording.push({
+        t: Number(world.runTime.toFixed(3)),
+        x: Math.round(p.x * 10) / 10,
+        y: Math.round(p.y * 10) / 10,
+        facing: p.facing,
+        form: p.form,
+        crouching: p.crouching,
+        bellySliding: p.bellySliding,
+        spinning: p.spinTimer > 0,
+      });
+    }
     const heightBonus = Math.max(100, Math.round((LEVEL_ROWS * TILE_SIZE - p.y) * 2.5));
     world.score += heightBonus;
-    addPopup(world, flagX, p.y, `+${heightBonus}`);
+    addPopup(world, flagX, p.y, formatSpeedrunTime(world.runTime));
     onSfx?.('flagpole');
     return;
   }
